@@ -128,6 +128,9 @@ pub struct ZPub<T: ZMessage, S: ZSerializer> {
     // TODO: replace this with zenoh's global entity id
     gid: GidArray,
     inner: AdvancedPublisher<'static>,
+    /// Held from taking the Zenoh timestamp until the sample is sent, so that
+    /// samples leave in timestamp order when threads share the publisher.
+    publish_lock: parking_lot::Mutex<()>,
     _lv_token: LivelinessToken,
     with_attachment: bool,
     clock: crate::time::ZClock,
@@ -382,6 +385,7 @@ where
             entity: self.entity,
             sn: AtomicUsize::new(0),
             inner,
+            publish_lock: parking_lot::Mutex::new(()),
             _lv_token: lv_token,
             gid,
             clock: self.clock,
@@ -464,9 +468,6 @@ where
     }
 
     /// Serialize and publish `msg` on the topic. Blocks until the put completes.
-    ///
-    /// Use [`async_publish`](ZPub::async_publish) when calling from async code to
-    /// avoid blocking the executor.
     #[tracing::instrument(name = "publish", level = "trace", skip(self, msg), fields(
         topic = %self.entity.topic,
         sn = self.sn.load(Ordering::Acquire),
@@ -524,6 +525,7 @@ where
 
         let zbytes = zenoh::bytes::ZBytes::from(zbuf);
 
+        let _guard = self.publish_lock.lock();
         let mut put_builder = self.inner.put(zbytes);
 
         // Set encoding if configured (performance: uses cached Arc to avoid clone overhead)
@@ -541,9 +543,8 @@ where
         put_builder.wait()
     }
 
-    /// Serialize and publish `msg` on the topic. Yields to the async executor
-    /// while the put is in progress, making this safe to call from within
-    /// a Tokio task without blocking the thread.
+    /// Serialize and publish `msg` on the topic. The put completes before this
+    /// returns and does not yield to the async executor.
     pub async fn async_publish(&self, msg: &T) -> Result<()> {
         // Try direct SHM serialization if configured
         let zbuf = if let Some(ref shm_cfg) = self.shm_config {
@@ -562,6 +563,7 @@ where
         };
 
         let zbytes = zenoh::bytes::ZBytes::from(zbuf);
+        let _guard = self.publish_lock.lock();
         let mut put_builder = self.inner.put(zbytes);
 
         // Set encoding if configured
@@ -572,7 +574,8 @@ where
         if self.with_attachment {
             put_builder = put_builder.attachment(self.new_attachment());
         }
-        put_builder.await
+        // The put resolves without yielding, so the guard is not held across an await.
+        put_builder.wait()
     }
 
     /// Publish pre-serialized data directly
@@ -583,6 +586,7 @@ where
     /// - `ZBuf` - zero-copy buffer (preferred for performance)
     /// - `ZBytes` - zenoh bytes
     pub fn publish_serialized(&self, data: impl Into<zenoh::bytes::ZBytes>) -> Result<()> {
+        let _guard = self.publish_lock.lock();
         let mut put_builder = self.inner.put(data);
 
         // Set encoding if configured
@@ -598,6 +602,7 @@ where
 
     pub fn publish_sample(&self, msg: &Sample) -> Result<()> {
         let payload = msg.payload().to_bytes();
+        let _guard = self.publish_lock.lock();
         // NOTE: pass by reference to avoid copy
         let mut put_builder = self.inner.put(&payload);
 
