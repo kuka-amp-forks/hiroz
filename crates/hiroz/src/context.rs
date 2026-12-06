@@ -83,6 +83,7 @@ pub struct ZContextBuilder {
     shm_config: Option<Arc<crate::shm::ShmConfig>>,
     keyexpr_format: hiroz_protocol::KeyExprFormat,
     clock: Option<ZClock>,
+    shared: Option<(Arc<Session>, Arc<GlobalCounter>)>,
 }
 
 /// The builder's resolved (or pending) ROS domain id.
@@ -154,6 +155,7 @@ impl Default for ZContextBuilder {
             shm_config: None,
             keyexpr_format: hiroz_protocol::KeyExprFormat::default(),
             clock: None,
+            shared: None,
         }
     }
 }
@@ -304,6 +306,36 @@ impl ZContextBuilder {
     /// ```
     pub fn with_zenoh_config(mut self, config: zenoh::Config) -> Self {
         self.zenoh_config = Some(config);
+        self
+    }
+
+    /// Build on `other`'s Zenoh session instead of opening a new one.
+    ///
+    /// One session can serve several ROS domains, since rmw_zenoh puts the
+    /// domain first in every key and liveliness token. Entity ids come from
+    /// `other`'s counter, so GIDs, hashed from the session's zid and the entity
+    /// id, stay unique across every context on the session. The session is
+    /// already open, so `build()` rejects Zenoh config settings on this
+    /// builder, and `ZENOH_CONFIG_OVERRIDE` is not read.
+    ///
+    /// # Example
+    /// ```
+    /// use hiroz::context::ZContextBuilder;
+    /// use hiroz::Builder;
+    ///
+    /// let first = ZContextBuilder::default()
+    ///     .with_domain_id(1)
+    ///     .disable_multicast_scouting()
+    ///     .build()?;
+    /// let second = ZContextBuilder::default()
+    ///     .with_domain_id(2)
+    ///     .with_session_of(&first)
+    ///     .build()?;
+    /// assert_eq!(first.session().zid(), second.session().zid());
+    /// # Ok::<(), zenoh::Error>(())
+    /// ```
+    pub fn with_session_of(mut self, other: &ZContext) -> Self {
+        self.shared = Some((other.session.clone(), other.counter.clone()));
         self
     }
 
@@ -567,8 +599,20 @@ impl Builder for ZContextBuilder {
         // Capture enclave before moving self
         let enclave = self.enclave.clone();
 
+        if let Some((session, counter)) = self.shared.clone() {
+            if self.zenoh_config.is_some()
+                || self.config_file.is_some()
+                || !self.config_overrides.is_empty()
+            {
+                return Err("with_session_of() builds on an open session; \
+                            Zenoh config settings would be ignored"
+                    .into());
+            }
+            return self.finish(session, counter, enclave);
+        }
+
         // Apply environment variable overrides first
-        let builder = self.apply_env_overrides()?;
+        let mut builder = self.apply_env_overrides()?;
         debug!(
             "[CTX] Applied {} env overrides",
             builder.config_overrides.len()
@@ -583,7 +627,7 @@ impl Builder for ZContextBuilder {
         let has_config_file = builder.config_file.is_some();
         let has_env_config = std::env::var("ZENOH_SESSION_CONFIG_URI").is_ok();
 
-        let mut config = if let Some(config) = builder.zenoh_config {
+        let mut config = if let Some(config) = builder.zenoh_config.take() {
             config
         } else if let Some(ref config_file) = builder.config_file {
             // Use explicit config file
@@ -606,7 +650,7 @@ impl Builder for ZContextBuilder {
         }
 
         // Apply all JSON overrides
-        for (key, value) in builder.config_overrides {
+        for (key, value) in std::mem::take(&mut builder.config_overrides) {
             let value_str = serde_json::to_string(&value)
                 .map_err(|e| format!("Failed to serialize value for key '{}': {}", key, e))?;
 
@@ -632,26 +676,41 @@ impl Builder for ZContextBuilder {
             }
         }
 
-        let DomainId::Value(domain_id) = builder.domain_id else {
+        builder.finish(
+            Arc::new(session),
+            Arc::new(GlobalCounter::default()),
+            enclave,
+        )
+    }
+}
+
+impl ZContextBuilder {
+    fn finish(
+        self,
+        session: Arc<Session>,
+        counter: Arc<GlobalCounter>,
+        enclave: String,
+    ) -> Result<ZContext> {
+        let DomainId::Value(domain_id) = self.domain_id else {
             unreachable!("build() already rejected a non-Value domain_id above")
         };
         let graph = Arc::new(Graph::new(
             &session,
             domain_id,
-            builder.keyexpr_format.clone(),
+            self.keyexpr_format.clone(),
         )?);
 
         Ok(ZContext {
-            session: Arc::new(session),
-            counter: Arc::new(GlobalCounter::default()),
+            session,
+            counter,
             domain_id,
-            namespace: builder.namespace,
+            namespace: self.namespace,
             enclave,
             graph,
-            remap_rules: builder.remap_rules,
-            shm_config: builder.shm_config,
-            keyexpr_format: builder.keyexpr_format,
-            clock: builder.clock.unwrap_or_default(),
+            remap_rules: self.remap_rules,
+            shm_config: self.shm_config,
+            keyexpr_format: self.keyexpr_format,
+            clock: self.clock.unwrap_or_default(),
         })
     }
 }
@@ -746,7 +805,8 @@ impl ZContext {
     /// Close the underlying Zenoh session, releasing all network resources.
     ///
     /// After calling `shutdown`, all nodes, publishers, subscribers, and
-    /// service clients/servers created from this context become invalid.
+    /// service clients/servers created from this context, and from every
+    /// context sharing its session, become invalid.
     pub fn shutdown(&self) -> Result<()> {
         self.session.close().wait()
     }
