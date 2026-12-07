@@ -84,6 +84,7 @@ pub struct ZContextBuilder {
     keyexpr_format: hiroz_protocol::KeyExprFormat,
     clock: Option<ZClock>,
     shared: Option<(Arc<Session>, Arc<GlobalCounter>)>,
+    enable_graph: bool,
 }
 
 /// The builder's resolved (or pending) ROS domain id.
@@ -156,6 +157,7 @@ impl Default for ZContextBuilder {
             keyexpr_format: hiroz_protocol::KeyExprFormat::default(),
             clock: None,
             shared: None,
+            enable_graph: true,
         }
     }
 }
@@ -336,6 +338,26 @@ impl ZContextBuilder {
     /// ```
     pub fn with_session_of(mut self, other: &ZContext) -> Self {
         self.shared = Some((other.session.clone(), other.counter.clone()));
+        self
+    }
+
+    /// Do not discover other sessions' entities in this context's graph.
+    ///
+    /// By default, every context subscribes to all liveliness tokens of its
+    /// domain and queries the live ones at build time. Call this to opt out
+    /// when nothing reads the graph: the subscription costs CPU on every
+    /// token change in the domain.
+    ///
+    /// The graph then stays empty, so these find nothing and time out or
+    /// come back empty:
+    /// `ZPub::wait_for_subscription`, `ZSub::wait_for_publisher`,
+    /// `ZActionClient::wait_for_server`, a goal's
+    /// `wait_for_feedback_subscriber`, `ZNode::discover_service_schema`,
+    /// dynamic topic discovery, and any reader of [`ZContext::graph`] or its
+    /// event callbacks. Other sessions still discover this context's
+    /// entities, which declare their own liveliness tokens.
+    pub fn without_graph(mut self) -> Self {
+        self.enable_graph = false;
         self
     }
 
@@ -694,11 +716,11 @@ impl ZContextBuilder {
         let DomainId::Value(domain_id) = self.domain_id else {
             unreachable!("build() already rejected a non-Value domain_id above")
         };
-        let graph = Arc::new(Graph::new(
-            &session,
-            domain_id,
-            self.keyexpr_format.clone(),
-        )?);
+        let graph = Arc::new(if self.enable_graph {
+            Graph::new(&session, domain_id, self.keyexpr_format.clone())?
+        } else {
+            Graph::without_discovery(&session, self.keyexpr_format.clone())
+        });
 
         Ok(ZContext {
             session,
