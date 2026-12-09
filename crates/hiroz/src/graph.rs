@@ -435,7 +435,8 @@ pub struct Graph {
     /// The liveliness callback holds `data` first, then releases it, then acquires this
     /// mutex — so both locks are never held simultaneously.
     pub change_signal: Arc<(StdMutex<()>, Condvar)>,
-    _subscriber: Subscriber<()>,
+    /// `None` for a graph built with [`Graph::without_discovery`].
+    _subscriber: Option<Subscriber<()>>,
 }
 
 impl std::fmt::Debug for Graph {
@@ -461,6 +462,22 @@ impl Graph {
         Self::new_with_pattern(session, domain_id, liveliness_pattern, move |ke| {
             format.parse_liveliness(ke)
         })
+    }
+
+    /// Create a Graph that discovers nothing.
+    ///
+    /// It declares no liveliness subscriber and sends no backfill query, so
+    /// it holds only what `add_local_entity` puts in it.
+    pub fn without_discovery(session: &Session, format: hiroz_protocol::KeyExprFormat) -> Self {
+        let parser: EntityParser = Arc::new(move |ke| format.parse_liveliness(ke));
+        Self {
+            data: Arc::new(Mutex::new(GraphData::new_with_parser(parser))),
+            event_manager: Arc::new(GraphEventManager::new()),
+            zid: session.zid(),
+            change_notify: Arc::new(Notify::new()),
+            change_signal: Arc::new((StdMutex::new(()), Condvar::new())),
+            _subscriber: None,
+        }
     }
 
     pub(crate) async fn wait_until<F>(&self, timeout: Duration, predicate: F) -> bool
@@ -745,7 +762,7 @@ impl Graph {
         );
 
         Ok(Self {
-            _subscriber: sub,
+            _subscriber: Some(sub),
             data: graph_data,
             event_manager,
             change_notify,
