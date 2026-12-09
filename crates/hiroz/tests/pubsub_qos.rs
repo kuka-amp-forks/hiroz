@@ -1075,3 +1075,48 @@ mod tests {
         Ok(())
     }
 }
+
+/// The FFI raw publisher maps congestion control as rmw_zenoh_cpp does.
+#[cfg(feature = "ffi")]
+#[test]
+fn test_raw_publisher_congestion_control_matches_rmw_zenoh() {
+    use zenoh::qos::CongestionControl;
+
+    let ctx = ZContextBuilder::default()
+        .disable_multicast_scouting()
+        .build()
+        .unwrap();
+    let node = ctx.create_node("raw_congestion_probe").build().unwrap();
+    let keep_last = QosHistory::KeepLast(NonZeroUsize::new(1).unwrap());
+    let cases = [
+        (None, CongestionControl::Drop),
+        (
+            Some((QosReliability::Reliable, keep_last)),
+            CongestionControl::Drop,
+        ),
+        (
+            Some((QosReliability::Reliable, QosHistory::KeepAll)),
+            CongestionControl::Block,
+        ),
+        (
+            Some((QosReliability::BestEffort, keep_last)),
+            CongestionControl::Drop,
+        ),
+    ];
+    for (i, (qos, expected)) in cases.into_iter().enumerate() {
+        let qos = qos.map(|(reliability, history)| QosProfile {
+            reliability,
+            history,
+            ..Default::default()
+        });
+        let publisher = node
+            .create_raw_publisher_with_qos(
+                &format!("/raw_congestion_{i}"),
+                "std_msgs::msg::dds_::String_",
+                "",
+                qos,
+            )
+            .unwrap();
+        assert_eq!(publisher.inner.congestion_control(), expected, "{qos:?}");
+    }
+}

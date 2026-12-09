@@ -69,8 +69,11 @@ fn cache_depth_from_history(history: QosHistory) -> usize {
 
 /// Declare a publisher with hiroz QoS applied, as rmw_zenoh_cpp's
 /// `rmw_publisher_data.cpp` does: congestion control `Block` only for
-/// `Reliable` + `KeepAll`, so a subscriber that stops reading cannot stall a
-/// `KeepLast` publisher, then the TransientLocal setup.
+/// `Reliable` + `KeepAll`, then the TransientLocal setup. With `Drop`, a
+/// subscriber that stops reading still holds up each put of a `KeepLast`
+/// publisher for up to the transport's `wait_before_drop` before the sample
+/// is dropped, instead of blocking it until `wait_before_close` closes the
+/// link.
 pub(crate) fn declare_publisher<'a, 'b, 'c>(
     session: &'a Session,
     key_expr: KeyExpr<'b>,
@@ -364,11 +367,13 @@ where
         let key_expr = (*topic_ke).clone(); // Deref and clone the KeyExpr
         debug!("[PUB] Key expression: {}", key_expr);
 
-        debug!(
-            "[PUB] Durability: {:?}, history: {:?}",
-            self.entity.qos.durability, self.entity.qos.history
-        );
         let inner = declare_publisher(&self.session, key_expr, &self.entity.qos).wait()?;
+        debug!(
+            "[PUB] Durability: {:?}, history: {:?}, congestion control: {:?}",
+            self.entity.qos.durability,
+            self.entity.qos.history,
+            inner.congestion_control()
+        );
         debug!("[PUB] Publisher ready: topic={}", self.entity.topic);
 
         let lv_ke = self
