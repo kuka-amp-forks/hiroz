@@ -146,6 +146,40 @@ pub(crate) fn apply_transient_local_sub<'a, 'b, 'c, H>(
     builder
 }
 
+/// A subscription, on the transport its durability needs.
+///
+/// A volatile subscription is a plain Zenoh subscriber. The
+/// `AdvancedSubscriber` gives it no history or recovery, and drops a sample
+/// whose timestamp is not newer than the last one from the same session.
+pub enum SubscriberTransport {
+    Volatile(zenoh::pubsub::Subscriber<()>),
+    TransientLocal(AdvancedSubscriber<()>),
+}
+
+/// Declare a subscriber with hiroz QoS applied.
+pub(crate) fn declare_subscriber_with_qos<F>(
+    session: &Session,
+    key_expr: KeyExpr<'static>,
+    callback: F,
+    qos: &hiroz_protocol::qos::QosProfile,
+    locality: Option<zenoh::sample::Locality>,
+) -> Result<SubscriberTransport>
+where
+    F: Fn(Sample) + Send + Sync + 'static,
+{
+    let mut builder = session.declare_subscriber(key_expr).callback(callback);
+    if let Some(locality) = locality {
+        builder = builder.allowed_origin(locality);
+        debug!("[SUB] Locality restriction: {:?}", locality);
+    }
+    if matches!(qos.durability, QosDurability::TransientLocal) {
+        let builder = apply_transient_local_sub(builder.advanced(), qos);
+        Ok(SubscriberTransport::TransientLocal(builder.wait()?))
+    } else {
+        Ok(SubscriberTransport::Volatile(builder.wait()?))
+    }
+}
+
 /// A typed ROS 2-style publisher. Send messages with [`publish`](ZPub::publish)
 /// (synchronous) or [`async_publish`](ZPub::async_publish) (async).
 ///
@@ -867,21 +901,13 @@ where
             handler.handle(sample)
         };
 
-        // Build an AdvancedSubscriber and configure based on durability
-        let mut sub_builder = self
-            .session
-            .declare_subscriber(key_expr)
-            .callback(validated_handler)
-            .advanced();
-
-        // Apply locality restriction if specified
-        if let Some(locality) = self.locality {
-            sub_builder = sub_builder.allowed_origin(locality);
-            debug!("[SUB] Locality restriction: {:?}", locality);
-        }
-
-        let sub_builder = apply_transient_local_sub(sub_builder, &self.entity.qos);
-        let inner = sub_builder.wait()?;
+        let inner = declare_subscriber_with_qos(
+            &self.session,
+            key_expr,
+            validated_handler,
+            &self.entity.qos,
+            self.locality,
+        )?;
 
         let lv_ke = self
             .keyexpr_format
@@ -913,6 +939,12 @@ where
     /// received message, bypassing the internal queue. The callback receives the
     /// deserialized message directly. Liveliness tokens and event management are
     /// preserved.
+    ///
+    /// # Concurrency
+    ///
+    /// On a volatile subscription the callback may run on several threads at
+    /// once, for example when samples arrive on different links or from a
+    /// publisher in the same session.
     ///
     /// # Ownership
     ///
@@ -1010,7 +1042,7 @@ where
 pub struct ZSub<T: ZMessage, Q, S: ZDeserializer> {
     pub entity: EndpointEntity,
     pub queue: Option<Arc<BoundedQueue<Q>>>,
-    _inner: AdvancedSubscriber<()>,
+    _inner: SubscriberTransport,
     _lv_token: LivelinessToken,
     events_mgr: Arc<Mutex<EventsManager>>,
     graph: Arc<Graph>,
