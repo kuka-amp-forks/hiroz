@@ -657,10 +657,9 @@ impl ZNode {
     {
         use crate::{
             entity::{EndpointEntity, EndpointKind},
-            pubsub::apply_transient_local_sub,
+            pubsub::declare_subscriber_with_qos,
             topic_name,
         };
-        use zenoh_ext::AdvancedSubscriberBuilderExt;
 
         let qualified_topic =
             topic_name::qualify_topic_name(topic, &self.entity.namespace, &self.entity.name)
@@ -681,15 +680,16 @@ impl ZNode {
         };
 
         let topic_ke = self.keyexpr_format.topic_key_expr(&entity)?;
-        let subscriber = self
-            .session
-            .declare_subscriber((*topic_ke).clone())
-            .callback(move |sample| {
+        let subscriber = declare_subscriber_with_qos(
+            &self.session,
+            (*topic_ke).clone(),
+            move |sample| {
                 let payload = sample.payload().to_bytes();
                 callback(&payload);
-            })
-            .advanced();
-        let subscriber = apply_transient_local_sub(subscriber, &entity.qos).wait()?;
+            },
+            &entity.qos,
+            None,
+        )?;
 
         Ok(crate::ffi::subscriber::RawSubscriber { inner: subscriber })
     }
